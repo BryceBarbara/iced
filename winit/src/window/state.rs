@@ -135,6 +135,19 @@ where
         self.style.text_color
     }
 
+    /// The window's OS scale factor became `new_scale_factor`: the branch
+    /// `ScaleFactorChanged` takes, callable by a host that cannot build one
+    /// (it holds winit's `InnerSizeWriter`).
+    pub fn rescale(&mut self, new_scale_factor: f64) {
+        let size = self.viewport.physical_size();
+
+        self.viewport = Viewport::with_physical_size(
+            size,
+            new_scale_factor as f32 * self.scale_factor,
+        );
+        self.surface_version += 1;
+    }
+
     pub fn update(
         &mut self,
         program: &program::Instance<P>,
@@ -155,13 +168,7 @@ where
                 scale_factor: new_scale_factor,
                 ..
             } => {
-                let size = self.viewport.physical_size();
-
-                self.viewport = Viewport::with_physical_size(
-                    size,
-                    *new_scale_factor as f32 * self.scale_factor,
-                );
-                self.surface_version += 1;
+                self.rescale(*new_scale_factor);
             }
             WindowEvent::CursorMoved { position, .. }
             | WindowEvent::Touch(Touch {
