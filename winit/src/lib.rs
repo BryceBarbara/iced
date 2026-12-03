@@ -485,6 +485,11 @@ pub enum Event<Message: 'static, W = Arc<winit::window::Window>> {
     /// `process_window_event` queues a converted window event (for input
     /// winit cannot construct outside itself, such as a `KeyEvent`).
     Inject { id: window::Id, event: core::Event },
+    /// The window's OS scale factor changed to `scale`: what
+    /// `WindowEvent::ScaleFactorChanged` does, for a host that cannot build
+    /// one (it holds winit's `InnerSizeWriter`). The host's window must
+    /// already answer `scale_factor()` with `scale`.
+    Rescale { id: window::Id, scale: f64 },
     /// The host is exiting.
     Exit,
 }
@@ -520,6 +525,7 @@ impl<Message: 'static, W> Event<Message, W> {
             }
             Event::EventLoopAwakened(_) => "other",
             Event::Inject { .. } => "inject",
+            Event::Rescale { .. } => "rescale",
             Event::Exit => "exit",
         }
     }
@@ -1356,6 +1362,20 @@ pub async fn run_instance<P, E, W, C, K, D>(
                 }
             }
             Event::Inject { id, event } => {
+                trace::emit(Trace::Input { id, event: &event });
+                events.push((id, event));
+            }
+            Event::Rescale { id, scale } => {
+                let Some(window) = window_manager.get_mut(id) else {
+                    continue;
+                };
+
+                window.state.rescale(scale);
+
+                let event = core::Event::Window(
+                    window::Event::Rescaled(scale as f32),
+                );
+
                 trace::emit(Trace::Input { id, event: &event });
                 events.push((id, event));
             }

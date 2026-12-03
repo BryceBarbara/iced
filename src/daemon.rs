@@ -28,7 +28,7 @@ pub fn daemon<State, Message, Theme, Renderer>(
     boot: impl application::BootFn<State, Message>,
     update: impl application::UpdateFn<State, Message>,
     view: impl for<'a> ViewFn<'a, State, Message, Theme, Renderer>,
-) -> Daemon<impl Program<State = State, Message = Message, Theme = Theme>>
+) -> Daemon<impl Program<State = State, Message = Message, Theme = Theme, Renderer = Renderer>>
 where
     State: 'static,
     Message: Send + 'static,
@@ -191,7 +191,7 @@ impl<P: Program> Daemon<P> {
         self,
         title: impl TitleFn<P::State>,
     ) -> Daemon<
-        impl Program<State = P::State, Message = P::Message, Theme = P::Theme>,
+        impl Program<State = P::State, Message = P::Message, Theme = P::Theme, Renderer = P::Renderer>,
     > {
         Daemon {
             raw: program::with_title(self.raw, move |state, window| {
@@ -207,7 +207,7 @@ impl<P: Program> Daemon<P> {
         self,
         f: impl Fn(&P::State) -> Subscription<P::Message>,
     ) -> Daemon<
-        impl Program<State = P::State, Message = P::Message, Theme = P::Theme>,
+        impl Program<State = P::State, Message = P::Message, Theme = P::Theme, Renderer = P::Renderer>,
     > {
         Daemon {
             raw: program::with_subscription(self.raw, f),
@@ -221,7 +221,7 @@ impl<P: Program> Daemon<P> {
         self,
         f: impl ThemeFn<P::State, P::Theme>,
     ) -> Daemon<
-        impl Program<State = P::State, Message = P::Message, Theme = P::Theme>,
+        impl Program<State = P::State, Message = P::Message, Theme = P::Theme, Renderer = P::Renderer>,
     > {
         Daemon {
             raw: program::with_theme(self.raw, move |state, window| {
@@ -237,7 +237,7 @@ impl<P: Program> Daemon<P> {
         self,
         f: impl Fn(&P::State, &P::Theme) -> theme::Style,
     ) -> Daemon<
-        impl Program<State = P::State, Message = P::Message, Theme = P::Theme>,
+        impl Program<State = P::State, Message = P::Message, Theme = P::Theme, Renderer = P::Renderer>,
     > {
         Daemon {
             raw: program::with_style(self.raw, f),
@@ -251,7 +251,7 @@ impl<P: Program> Daemon<P> {
         self,
         f: impl Fn(&P::State, window::Id) -> f32,
     ) -> Daemon<
-        impl Program<State = P::State, Message = P::Message, Theme = P::Theme>,
+        impl Program<State = P::State, Message = P::Message, Theme = P::Theme, Renderer = P::Renderer>,
     > {
         Daemon {
             raw: program::with_scale_factor(self.raw, f),
@@ -264,7 +264,7 @@ impl<P: Program> Daemon<P> {
     pub fn executor<E>(
         self,
     ) -> Daemon<
-        impl Program<State = P::State, Message = P::Message, Theme = P::Theme>,
+        impl Program<State = P::State, Message = P::Message, Theme = P::Theme, Renderer = P::Renderer>,
     >
     where
         E: Executor,
