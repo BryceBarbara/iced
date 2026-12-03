@@ -493,8 +493,17 @@ impl<Message: 'static, W> Event<Message, W> {
     fn cause(&self) -> &'static str {
         match self {
             Event::WindowCreated { .. } => "created",
-            Event::EventLoopAwakened(winit::event::Event::NewEvents(_)) => {
-                "new_events"
+            Event::EventLoopAwakened(winit::event::Event::NewEvents(cause)) => {
+                match cause {
+                    winit::event::StartCause::Init => "init",
+                    winit::event::StartCause::ResumeTimeReached { .. } => {
+                        "resume"
+                    }
+                    winit::event::StartCause::WaitCancelled { .. } => {
+                        "wait_cancelled"
+                    }
+                    winit::event::StartCause::Poll => "poll",
+                }
             }
             Event::EventLoopAwakened(winit::event::Event::WindowEvent {
                 event: winit::event::WindowEvent::RedrawRequested,
@@ -842,6 +851,11 @@ pub async fn run_instance<P, E, W, C, K, D>(
                         else {
                             continue;
                         };
+
+                        trace::emit(Trace::Window {
+                            id,
+                            event: &event::WindowEvent::RedrawRequested,
+                        });
 
                         let physical_size = window.state.physical_size();
                         let mut logical_size = window.state.logical_size();
