@@ -1,0 +1,14 @@
+[package]
+name = "headless_loop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# P0.1 probe (binview deterministic GUI tier plan): one two-window daemon run on
+# the real winit loop (`windowed`) and on a simulated host (`sim`), both
+# writing the loop trace.
+[dependencies]
+iced = { path = "../..", default-features = false, features = ["tiny-skia", "wayland", "thread-pool"] }
+iced_winit = { path = "../../winit" }
+iced_tiny_skia = { path = "../../tiny_skia" }
+futures = { version = "0.3", features = ["executor"] }

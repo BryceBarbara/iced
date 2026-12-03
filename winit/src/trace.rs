@@ -10,8 +10,8 @@ use std::sync::RwLock;
 pub enum Trace<'a> {
     /// The loop received an event; `cause` names its kind.
     Wake {
-        /// The kind of event: `new_events`, `window`, `user`, `about_to_wait`,
-        /// `created`, `inject` or `exit`.
+        /// The kind of event: `init`, `resume`, `wait_cancelled`, `poll`,
+        /// `window`, `redraw`, `user`, `about_to_wait`, `created`, `inject`, `exit`.
         cause: &'static str,
     },
     /// A raw window event entered the loop (a recording of the input).
