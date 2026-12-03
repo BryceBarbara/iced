@@ -1,3 +1,4 @@
+use crate::futures::{MaybeSend, MaybeSync};
 use crate::futures::futures::{
     Future, Sink, StreamExt,
     channel::mpsc,
@@ -7,12 +8,29 @@ use crate::futures::futures::{
 use crate::graphics::shell;
 use crate::runtime::Action;
 use crate::runtime::window;
+use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
+
+/// Where a [`Proxy`] delivers its actions: the event loop's own queue.
+pub trait EventSink<T: 'static>: fmt::Debug + MaybeSend + MaybeSync + 'static {
+    /// Sends an action to the event loop.
+    fn send_event(&self, action: Action<T>);
+}
+
+impl<T: 'static> EventSink<T> for winit::event_loop::EventLoopProxy<Action<T>>
+where
+    Self: MaybeSend + MaybeSync,
+{
+    fn send_event(&self, action: Action<T>) {
+        let _ = winit::event_loop::EventLoopProxy::send_event(self, action);
+    }
+}
 
 /// An event loop proxy with backpressure that implements `Sink`.
 #[derive(Debug)]
 pub struct Proxy<T: 'static> {
-    raw: winit::event_loop::EventLoopProxy<Action<T>>,
+    raw: Arc<dyn EventSink<T>>,
     sender: mpsc::Sender<Action<T>>,
     notifier: mpsc::Sender<usize>,
 }
@@ -30,10 +48,11 @@ impl<T: 'static> Clone for Proxy<T> {
 impl<T: 'static> Proxy<T> {
     const MAX_SIZE: usize = 100;
 
-    /// Creates a new [`Proxy`] from an `EventLoopProxy`.
+    /// Creates a new [`Proxy`] from an [`EventSink`] (an `EventLoopProxy`).
     pub fn new(
-        raw: winit::event_loop::EventLoopProxy<Action<T>>,
+        raw: impl EventSink<T>,
     ) -> (Self, impl Future<Output = ()>) {
+        let raw: Arc<dyn EventSink<T>> = Arc::new(raw);
         let (notifier, mut processed) = mpsc::channel(Self::MAX_SIZE);
         let (sender, mut receiver) = mpsc::channel(Self::MAX_SIZE);
         let proxy = raw.clone();
@@ -45,7 +64,7 @@ impl<T: 'static> Proxy<T> {
                 if count < Self::MAX_SIZE {
                     select! {
                         message = receiver.select_next_some() => {
-                            let _ = proxy.send_event(message);
+                            proxy.send_event(message);
                             count += 1;
 
                         }
@@ -88,7 +107,7 @@ impl<T: 'static> Proxy<T> {
     /// Note: This skips the backpressure mechanism with an unbounded
     /// channel. Use sparingly!
     pub fn send_action(&self, action: Action<T>) {
-        let _ = self.raw.send_event(action);
+        self.raw.send_event(action);
     }
 
     /// Frees an amount of slots for additional messages to be queued in

@@ -18,27 +18,29 @@ use crate::core::{
 use crate::graphics::Compositor;
 use crate::program::{self, Program};
 use crate::runtime::window::raw_window_handle;
+use crate::RawWindow;
 
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::monitor::MonitorHandle;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-pub struct WindowManager<P, C>
+pub struct WindowManager<P, C, W>
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
     P::Theme: theme::Base,
 {
     aliases: BTreeMap<winit::window::WindowId, Id>,
-    entries: BTreeMap<Id, Window<P, C>>,
+    entries: BTreeMap<Id, Window<P, C, W>>,
 }
 
-impl<P, C> WindowManager<P, C>
+impl<P, C, W> WindowManager<P, C, W>
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
     P::Theme: theme::Base,
 {
     pub fn new() -> Self {
@@ -51,12 +53,12 @@ where
     pub fn insert(
         &mut self,
         id: Id,
-        window: Arc<winit::window::Window>,
+        window: W,
         program: &program::Instance<P>,
         compositor: &mut C,
         exit_on_close_request: bool,
         system_theme: theme::Mode,
-    ) -> &mut Window<P, C> {
+    ) -> &mut Window<P, C, W> {
         let state = State::new(program, id, &window, system_theme);
         let surface_size = state.physical_size();
         let surface_version = state.surface_version();
@@ -107,28 +109,28 @@ where
             .min()
     }
 
-    pub fn first(&self) -> Option<&Window<P, C>> {
+    pub fn first(&self) -> Option<&Window<P, C, W>> {
         self.entries.first_key_value().map(|(_id, window)| window)
     }
 
     pub fn iter_mut(
         &mut self,
-    ) -> impl Iterator<Item = (Id, &mut Window<P, C>)> {
+    ) -> impl Iterator<Item = (Id, &mut Window<P, C, W>)> {
         self.entries.iter_mut().map(|(k, v)| (*k, v))
     }
 
-    pub fn get(&self, id: Id) -> Option<&Window<P, C>> {
+    pub fn get(&self, id: Id) -> Option<&Window<P, C, W>> {
         self.entries.get(&id)
     }
 
-    pub fn get_mut(&mut self, id: Id) -> Option<&mut Window<P, C>> {
+    pub fn get_mut(&mut self, id: Id) -> Option<&mut Window<P, C, W>> {
         self.entries.get_mut(&id)
     }
 
     pub fn get_mut_alias(
         &mut self,
         id: winit::window::WindowId,
-    ) -> Option<(Id, &mut Window<P, C>)> {
+    ) -> Option<(Id, &mut Window<P, C, W>)> {
         let id = self.aliases.get(&id).copied()?;
 
         Some((id, self.get_mut(id)?))
@@ -138,7 +140,7 @@ where
         self.entries.values().last()?.raw.current_monitor()
     }
 
-    pub fn remove(&mut self, id: Id) -> Option<Window<P, C>> {
+    pub fn remove(&mut self, id: Id) -> Option<Window<P, C, W>> {
         let window = self.entries.remove(&id)?;
         let _ = self.aliases.remove(&window.raw.id());
 
@@ -146,10 +148,11 @@ where
     }
 }
 
-impl<P, C> Default for WindowManager<P, C>
+impl<P, C, W> Default for WindowManager<P, C, W>
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
     P::Theme: theme::Base,
 {
     fn default() -> Self {
@@ -157,13 +160,14 @@ where
     }
 }
 
-pub struct Window<P, C>
+pub struct Window<P, C, W>
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
     P::Theme: theme::Base,
 {
-    pub raw: Arc<winit::window::Window>,
+    pub raw: W,
     pub state: State<P>,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
@@ -175,10 +179,11 @@ where
     ime_state: Option<(Rectangle, input_method::Purpose)>,
 }
 
-impl<P, C> Window<P, C>
+impl<P, C, W> Window<P, C, W>
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
     P::Theme: theme::Base,
 {
     pub fn position(&self) -> Option<Point> {
@@ -304,10 +309,11 @@ where
     }
 }
 
-impl<P, C> raw_window_handle::HasWindowHandle for Window<P, C>
+impl<P, C, W> raw_window_handle::HasWindowHandle for Window<P, C, W>
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
 {
     fn window_handle(
         &self,
@@ -319,10 +325,11 @@ where
     }
 }
 
-impl<P, C> raw_window_handle::HasDisplayHandle for Window<P, C>
+impl<P, C, W> raw_window_handle::HasDisplayHandle for Window<P, C, W>
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
 {
     fn display_handle(
         &self,
