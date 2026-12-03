@@ -28,6 +28,8 @@ pub use winit;
 
 pub mod clipboard;
 pub mod conversion;
+pub mod raw_window;
+pub mod trace;
 
 mod error;
 mod proxy;
@@ -35,7 +37,8 @@ mod window;
 
 pub use clipboard::Clipboard;
 pub use error::Error;
-pub use proxy::Proxy;
+pub use proxy::{EventSink, Proxy};
+pub use raw_window::RawWindow;
 
 use crate::core::mouse;
 use crate::core::renderer;
@@ -56,6 +59,7 @@ use crate::runtime::user_interface::{self, UserInterface};
 use crate::runtime::{Action, Task};
 
 use program::Program;
+use trace::Trace;
 use window::WindowManager;
 
 use rustc_hash::FxHashMap;
@@ -127,7 +131,14 @@ where
     let (control_sender, control_receiver) = mpsc::unbounded();
     let (system_theme_sender, system_theme_receiver) = oneshot::channel();
 
-    let instance = Box::pin(run_instance::<P>(
+    let instance = Box::pin(run_instance::<
+        P,
+        _,
+        _,
+        <P::Renderer as compositor::Default>::Compositor,
+        Clipboard,
+        _,
+    >(
         program,
         runtime,
         proxy.clone(),
@@ -138,6 +149,8 @@ where
         graphics_settings,
         settings.fonts,
         system_theme_receiver,
+        Instant::now,
+        None,
     ));
 
     let context = task::Context::from_waker(task::noop_waker_ref());
@@ -454,21 +467,59 @@ where
     }
 }
 
+/// An event a host sends into [`run_instance`].
 #[derive(Debug)]
-enum Event<Message: 'static> {
+#[allow(missing_docs)]
+pub enum Event<Message: 'static, W = Arc<winit::window::Window>> {
+    /// The host created the window a [`Control::CreateWindow`] asked for.
     WindowCreated {
         id: window::Id,
-        window: Arc<winit::window::Window>,
+        window: W,
         exit_on_close_request: bool,
         make_visible: bool,
         on_open: oneshot::Sender<window::Id>,
     },
+    /// The event loop delivered an event.
     EventLoopAwakened(winit::event::Event<Message>),
+    /// An already converted event for a window, queued exactly as
+    /// `process_window_event` queues a converted window event (for input
+    /// winit cannot construct outside itself, such as a `KeyEvent`).
+    Inject { id: window::Id, event: core::Event },
+    /// The host is exiting.
     Exit,
 }
 
+impl<Message: 'static, W> Event<Message, W> {
+    fn cause(&self) -> &'static str {
+        match self {
+            Event::WindowCreated { .. } => "created",
+            Event::EventLoopAwakened(winit::event::Event::NewEvents(_)) => {
+                "new_events"
+            }
+            Event::EventLoopAwakened(winit::event::Event::WindowEvent {
+                event: winit::event::WindowEvent::RedrawRequested,
+                ..
+            }) => "redraw",
+            Event::EventLoopAwakened(winit::event::Event::WindowEvent {
+                ..
+            }) => "window",
+            Event::EventLoopAwakened(winit::event::Event::UserEvent(_)) => {
+                "user"
+            }
+            Event::EventLoopAwakened(winit::event::Event::AboutToWait) => {
+                "about_to_wait"
+            }
+            Event::EventLoopAwakened(_) => "other",
+            Event::Inject { .. } => "inject",
+            Event::Exit => "exit",
+        }
+    }
+}
+
+/// A request [`run_instance`] makes of its host.
 #[derive(Debug)]
-enum Control {
+#[allow(missing_docs)]
+pub enum Control {
     ChangeFlow(winit::event_loop::ControlFlow),
     Exit,
     Crash(Error),
@@ -483,20 +534,33 @@ enum Control {
     SetAutomaticWindowTabbing(bool),
 }
 
-async fn run_instance<P>(
+/// Runs the event loop of a [`Program`] over its host: the winit host in
+/// [`run`], or any other that drives this future the way [`run`] does (send
+/// an [`Event`], poll, drain every [`Control`]).
+///
+/// `now` is the clock that decides redraw deadlines; `fixed_theme`, when
+/// set, is the system theme instead of the one the platform reports.
+pub async fn run_instance<P, E, W, C, K, D>(
     mut program: program::Instance<P>,
-    mut runtime: Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
+    mut runtime: Runtime<E, Proxy<P::Message>, Action<P::Message>>,
     mut proxy: Proxy<P::Message>,
-    mut event_receiver: mpsc::UnboundedReceiver<Event<Action<P::Message>>>,
+    mut event_receiver: mpsc::UnboundedReceiver<Event<Action<P::Message>, W>>,
     mut control_sender: mpsc::UnboundedSender<Control>,
-    display_handle: winit::event_loop::OwnedDisplayHandle,
+    display_handle: D,
     is_daemon: bool,
     graphics_settings: graphics::Settings,
     default_fonts: Vec<Cow<'static, [u8]>>,
     mut _system_theme: oneshot::Receiver<theme::Mode>,
+    now: fn() -> Instant,
+    fixed_theme: Option<theme::Mode>,
 ) where
     P: Program + 'static,
     P::Theme: theme::Base,
+    E: Executor,
+    W: RawWindow,
+    C: Compositor<Renderer = P::Renderer> + 'static,
+    K: clipboard::Connect<W>,
+    D: compositor::Display + Clone,
 {
     use winit::event;
     use winit::event_loop::ControlFlow;
@@ -511,10 +575,14 @@ async fn run_instance<P>(
 
     let mut ui_caches = FxHashMap::default();
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
-    let mut clipboard = Clipboard::unconnected();
+    let mut clipboard = K::unconnected();
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
-    let mut system_theme = {
+    let mut system_theme = 'theme: {
+        if let Some(mode) = fixed_theme {
+            break 'theme mode;
+        }
+
         let to_mode = |color_scheme| match color_scheme {
             mundy::ColorScheme::NoPreference => theme::Mode::None,
             mundy::ColorScheme::Light => theme::Mode::Light,
@@ -543,8 +611,9 @@ async fn run_instance<P>(
     };
 
     #[cfg(not(all(feature = "linux-theme-detection", target_os = "linux")))]
-    let mut system_theme =
-        _system_theme.try_recv().ok().flatten().unwrap_or_default();
+    let mut system_theme = fixed_theme.unwrap_or_else(|| {
+        _system_theme.try_recv().ok().flatten().unwrap_or_default()
+    });
 
     log::info!("System theme: {system_theme:?}");
 
@@ -559,6 +628,10 @@ async fn run_instance<P>(
         let Some(event) = event else {
             break;
         };
+
+        trace::emit(Trace::Wake {
+            cause: event.cause(),
+        });
 
         match event {
             Event::WindowCreated {
@@ -582,7 +655,7 @@ async fn run_instance<P>(
                             let shell = Shell::new(proxy.clone());
 
                             let mut compositor =
-                                <P::Renderer as compositor::Default>::Compositor::new(
+                                C::new(
                                     graphics_settings,
                                     display_handle,
                                     window,
@@ -698,7 +771,7 @@ async fn run_instance<P>(
                 ));
 
                 if clipboard.window_id().is_none() {
-                    clipboard = Clipboard::connect(window.raw.clone());
+                    clipboard = K::connect(window.raw.clone());
                 }
 
                 let _ = on_open.send(id);
@@ -714,7 +787,7 @@ async fn run_instance<P>(
                     event::Event::NewEvents(
                         event::StartCause::ResumeTimeReached { .. },
                     ) => {
-                        let now = Instant::now();
+                        let now = now();
 
                         for (_id, window) in window_manager.iter_mut() {
                             if let Some(redraw_at) = window.redraw_at
@@ -787,6 +860,7 @@ async fn run_instance<P>(
                                 .expect("Remove user interface");
 
                             let layout_span = debug::layout(id);
+                            trace::emit(Trace::Relayout(id));
                             let _ = user_interfaces.insert(
                                 id,
                                 ui.relayout(logical_size, &mut window.renderer),
@@ -804,7 +878,7 @@ async fn run_instance<P>(
                         }
 
                         let redraw_event = core::Event::Window(
-                            window::Event::RedrawRequested(Instant::now()),
+                            window::Event::RedrawRequested(now()),
                         );
 
                         let cursor = window.state.cursor();
@@ -922,6 +996,7 @@ async fn run_instance<P>(
                                         .expect("Remove user interface");
 
                                     let layout_span = debug::layout(id);
+                                    trace::emit(Trace::Relayout(id));
                                     let _ = user_interfaces.insert(
                                         id,
                                         ui.relayout(
@@ -939,6 +1014,7 @@ async fn run_instance<P>(
                         interact_span.finish();
 
                         let draw_span = debug::draw(id);
+                        trace::emit(Trace::Draw(id));
                         interface.draw(
                             &mut window.renderer,
                             window.state.theme(),
@@ -970,6 +1046,7 @@ async fn run_instance<P>(
                         window.draw_preedit();
 
                         let present_span = debug::present(id);
+                        trace::emit(Trace::Present(id));
                         match current_compositor.present(
                             &mut window.renderer,
                             &mut window.surface,
@@ -1052,6 +1129,11 @@ async fn run_instance<P>(
                         else {
                             continue;
                         };
+
+                        trace::emit(Trace::Window {
+                            id,
+                            event: &window_event,
+                        });
 
                         match window_event {
                             winit::event::WindowEvent::Resized(_) => {
@@ -1136,6 +1218,11 @@ async fn run_instance<P>(
                             if window_events.is_empty() && messages.is_empty() {
                                 continue;
                             }
+
+                            trace::emit(Trace::Batch {
+                                id,
+                                events: window_events.len(),
+                            });
 
                             let (ui_state, statuses) = user_interfaces
                                 .get_mut(&id)
@@ -1254,6 +1341,10 @@ async fn run_instance<P>(
                     _ => {}
                 }
             }
+            Event::Inject { id, event } => {
+                trace::emit(Trace::Input { id, event: &event });
+                events.push((id, event));
+            }
             Event::Exit => break,
         }
     }
@@ -1273,6 +1364,7 @@ where
     P::Theme: theme::Base,
 {
     let view_span = debug::view(id);
+    trace::emit(Trace::View(id));
     let view = program.view(id);
     view_span.finish();
 
@@ -1294,6 +1386,10 @@ where
     use futures::futures;
 
     let mut actions = Vec::new();
+
+    trace::emit(Trace::Update {
+        messages: messages.len(),
+    });
 
     for message in messages.drain(..) {
         let task = runtime.enter(|| program.update(message));
@@ -1330,15 +1426,16 @@ where
 
 /// Updates the state of a [`window::Window`] with a `winit` event and queues
 /// the resulting [`core::Event`], if any.
-fn process_window_event<P, C>(
+fn process_window_event<P, C, W>(
     id: window::Id,
-    window: &mut window::Window<P, C>,
+    window: &mut window::Window<P, C, W>,
     program: &program::Instance<P>,
     event: winit::event::WindowEvent,
     events: &mut Vec<(window::Id, core::Event)>,
 ) where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
     P::Theme: theme::Base,
 {
     window.state.update(program, &window.raw, &event);
@@ -1348,30 +1445,34 @@ fn process_window_event<P, C>(
         window.state.scale_factor(),
         window.state.modifiers(),
     ) {
+        trace::emit(Trace::Input { id, event: &event });
         events.push((id, event));
     }
 }
 
-fn run_action<'a, P, C>(
+fn run_action<'a, P, C, E, W, K>(
     action: Action<P::Message>,
     program: &'a program::Instance<P>,
-    runtime: &mut Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
+    runtime: &mut Runtime<E, Proxy<P::Message>, Action<P::Message>>,
     compositor: &mut Option<C>,
     events: &mut Vec<(window::Id, core::Event)>,
     messages: &mut Vec<P::Message>,
-    clipboard: &mut Clipboard,
+    clipboard: &mut K,
     control_sender: &mut mpsc::UnboundedSender<Control>,
     interfaces: &mut FxHashMap<
         window::Id,
         UserInterface<'a, P::Message, P::Theme, P::Renderer>,
     >,
-    window_manager: &mut WindowManager<P, C>,
+    window_manager: &mut WindowManager<P, C, W>,
     ui_caches: &mut FxHashMap<window::Id, user_interface::Cache>,
     is_window_opening: &mut bool,
     system_theme: &mut theme::Mode,
 ) where
     P: Program,
     C: Compositor<Renderer = P::Renderer> + 'static,
+    E: Executor,
+    W: RawWindow,
+    K: clipboard::Connect<W>,
     P::Theme: theme::Base,
 {
     use crate::runtime::clipboard;
@@ -1415,8 +1516,8 @@ fn run_action<'a, P, C>(
                         *clipboard = window_manager
                             .first()
                             .map(|window| window.raw.clone())
-                            .map(Clipboard::connect)
-                            .unwrap_or_else(Clipboard::unconnected);
+                            .map(K::connect)
+                            .unwrap_or_else(K::unconnected);
                     }
 
                     events.push((
@@ -1717,6 +1818,7 @@ fn run_action<'a, P, C>(
             window::Action::RelayoutAll => {
                 for (id, window) in window_manager.iter_mut() {
                     if let Some(ui) = interfaces.remove(&id) {
+                        trace::emit(Trace::Relayout(id));
                         let _ = interfaces.insert(
                             id,
                             ui.relayout(
@@ -1844,13 +1946,14 @@ fn run_action<'a, P, C>(
 }
 
 /// Build the user interface for every window.
-pub fn build_user_interfaces<'a, P: Program, C>(
+pub fn build_user_interfaces<'a, P: Program, C, W>(
     program: &'a program::Instance<P>,
-    window_manager: &mut WindowManager<P, C>,
+    window_manager: &mut WindowManager<P, C, W>,
     mut cached_user_interfaces: FxHashMap<window::Id, user_interface::Cache>,
 ) -> FxHashMap<window::Id, UserInterface<'a, P::Message, P::Theme, P::Renderer>>
 where
     C: Compositor<Renderer = P::Renderer>,
+    W: RawWindow,
     P::Theme: theme::Base,
 {
     for (id, window) in window_manager.iter_mut() {

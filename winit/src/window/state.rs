@@ -5,7 +5,7 @@ use crate::graphics::Viewport;
 use crate::program::{self, Program};
 
 use winit::event::{Touch, WindowEvent};
-use winit::window::Window;
+use crate::RawWindow;
 
 use std::fmt::{Debug, Formatter};
 
@@ -49,7 +49,7 @@ where
     pub fn new(
         program: &program::Instance<P>,
         window_id: window::Id,
-        window: &Window,
+        window: &impl RawWindow,
         system_theme: theme::Mode,
     ) -> Self {
         let title = program.title(window_id);
@@ -138,7 +138,7 @@ where
     pub fn update(
         &mut self,
         program: &program::Instance<P>,
-        window: &Window,
+        window: &impl RawWindow,
         event: &WindowEvent,
     ) {
         match event {
@@ -193,7 +193,7 @@ where
         &mut self,
         program: &program::Instance<P>,
         window_id: window::Id,
-        window: &Window,
+        window: &impl RawWindow,
     ) {
         // Update window title
         let new_title = program.title(window_id);

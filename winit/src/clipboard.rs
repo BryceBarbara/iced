@@ -92,6 +92,31 @@ impl Clipboard {
     }
 }
 
+/// A clipboard [`run_instance`](crate::run_instance) connects to one of its
+/// windows of type `W`.
+pub trait Connect<W>: crate::core::Clipboard + Sized {
+    /// Creates a new clipboard for the given window.
+    fn connect(window: W) -> Self;
+    /// Creates a new clipboard that isn't associated with a window.
+    fn unconnected() -> Self;
+    /// Returns the identifier of the window the clipboard is connected to.
+    fn window_id(&self) -> Option<WindowId>;
+}
+
+impl Connect<Arc<Window>> for Clipboard {
+    fn connect(window: Arc<Window>) -> Self {
+        Clipboard::connect(window)
+    }
+
+    fn unconnected() -> Self {
+        Clipboard::unconnected()
+    }
+
+    fn window_id(&self) -> Option<WindowId> {
+        Clipboard::window_id(self)
+    }
+}
+
 impl crate::core::Clipboard for Clipboard {
     fn read(&self, kind: Kind) -> Option<String> {
         self.read(kind)

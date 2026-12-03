@@ -50,7 +50,7 @@ use crate::core::mouse::{self, click};
 use crate::core::renderer;
 use crate::core::text::paragraph::{self, Paragraph as _};
 use crate::core::text::{self, Text};
-use crate::core::time::{Duration, Instant};
+use crate::core::time::{self, Duration, Instant};
 use crate::core::touch;
 use crate::core::widget;
 use crate::core::widget::operation::{self, Operation};
@@ -723,7 +723,7 @@ where
                 let click_position = cursor.position_over(layout.bounds());
 
                 state.is_focused = if click_position.is_some() {
-                    let now = Instant::now();
+                    let now = time::now();
 
                     Some(Focus {
                         updated_at: now,
@@ -888,7 +888,7 @@ where
                     }
 
                     if let Some(focus) = &mut state.is_focused {
-                        focus.updated_at = Instant::now();
+                        focus.updated_at = time::now();
                     }
 
                     if selection_before != state.cursor.selection(&value) {
@@ -952,7 +952,7 @@ where
                             shell.publish(message);
                             shell.capture_event();
 
-                            focus.updated_at = Instant::now();
+                            focus.updated_at = time::now();
                             update_cache(state, &self.value);
                             return;
                         }
@@ -991,7 +991,7 @@ where
                             shell.capture_event();
 
                             state.is_pasting = Some(content);
-                            focus.updated_at = Instant::now();
+                            focus.updated_at = time::now();
                             update_cache(state, &self.value);
                             return;
                         }
@@ -1001,7 +1001,7 @@ where
                             state.cursor.select_all(&self.value);
 
                             if cursor_before != state.cursor {
-                                focus.updated_at = Instant::now();
+                                focus.updated_at = time::now();
 
                                 shell.request_redraw();
                             }
@@ -1031,7 +1031,7 @@ where
                             shell.publish(message);
                             shell.capture_event();
 
-                            focus.updated_at = Instant::now();
+                            focus.updated_at = time::now();
                             update_cache(state, &self.value);
                             return;
                         }
@@ -1082,7 +1082,7 @@ where
                             shell.publish(message);
                             shell.capture_event();
 
-                            focus.updated_at = Instant::now();
+                            focus.updated_at = time::now();
                             update_cache(state, &self.value);
                         }
                         keyboard::Key::Named(key::Named::Delete) => {
@@ -1113,7 +1113,7 @@ where
                             shell.publish(message);
                             shell.capture_event();
 
-                            focus.updated_at = Instant::now();
+                            focus.updated_at = time::now();
                             update_cache(state, &self.value);
                         }
                         keyboard::Key::Named(key::Named::Home) => {
@@ -1129,7 +1129,7 @@ where
                             }
 
                             if cursor_before != state.cursor {
-                                focus.updated_at = Instant::now();
+                                focus.updated_at = time::now();
 
                                 shell.request_redraw();
                             }
@@ -1149,7 +1149,7 @@ where
                             }
 
                             if cursor_before != state.cursor {
-                                focus.updated_at = Instant::now();
+                                focus.updated_at = time::now();
 
                                 shell.request_redraw();
                             }
@@ -1187,7 +1187,7 @@ where
                             }
 
                             if cursor_before != state.cursor {
-                                focus.updated_at = Instant::now();
+                                focus.updated_at = time::now();
 
                                 shell.request_redraw();
                             }
@@ -1225,7 +1225,7 @@ where
                             }
 
                             if cursor_before != state.cursor {
-                                focus.updated_at = Instant::now();
+                                focus.updated_at = time::now();
 
                                 shell.request_redraw();
                             }
@@ -1299,7 +1299,7 @@ where
                             Editor::new(&mut self.value, &mut state.cursor);
                         editor.paste(Value::new(text));
 
-                        focus.updated_at = Instant::now();
+                        focus.updated_at = time::now();
                         state.is_pasting = None;
 
                         let message = (on_input)(editor.contents());
@@ -1322,7 +1322,7 @@ where
 
                 if let Some(focus) = &mut state.is_focused {
                     focus.is_window_focused = true;
-                    focus.updated_at = Instant::now();
+                    focus.updated_at = time::now();
 
                     shell.request_redraw();
                 }
@@ -1509,7 +1509,7 @@ impl<P: text::Paragraph> State<P> {
 
     /// Focuses the [`TextInput`].
     pub fn focus(&mut self) {
-        let now = Instant::now();
+        let now = time::now();
 
         self.is_focused = Some(Focus {
             updated_at: now,
