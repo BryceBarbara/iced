@@ -2128,6 +2128,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "headless_loop"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "iced",
+ "iced_tiny_skia",
+ "iced_winit",
+]
+
+[[package]]
 name = "heck"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

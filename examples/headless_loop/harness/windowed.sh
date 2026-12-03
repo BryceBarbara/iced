@@ -4,8 +4,8 @@
 # runner does. Run under dbus-run-session. $1 = trace out.
 set -u
 OUT=$1
-HERE=/home/primary/Projects/forks/headless-scratch
-BIN=/home/primary/Projects/forks/iced-headless/target/debug/headless_loop
+HERE=$(cd "$(dirname "$0")" && pwd)
+BIN=$HERE/../../../target/debug/headless_loop
 RT=$(mktemp -d)
 chmod 700 "$RT"
 export XDG_RUNTIME_DIR=$RT
