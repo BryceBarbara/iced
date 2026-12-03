@@ -281,21 +281,13 @@ where
                     task::Poll::Pending => match self.receiver.try_next() {
                         Ok(Some(control)) => match control {
                             Control::ChangeFlow(flow) => {
-                                use winit::event_loop::ControlFlow;
-
-                                match (event_loop.control_flow(), flow) {
-                                    (
-                                        ControlFlow::WaitUntil(current),
-                                        ControlFlow::WaitUntil(new),
-                                    ) if current < new => {}
-                                    (
-                                        ControlFlow::WaitUntil(target),
-                                        ControlFlow::Wait,
-                                    ) if target > Instant::now() => {}
-                                    _ => {
-                                        event_loop.set_control_flow(flow);
-                                    }
-                                }
+                                event_loop.set_control_flow(
+                                    merge_control_flow(
+                                        event_loop.control_flow(),
+                                        flow,
+                                        Instant::now(),
+                                    ),
+                                );
                             }
                             Control::CreateWindow {
                                 id,
@@ -1911,6 +1903,34 @@ pub fn user_force_quit(
     }
 }
 
+/// Merges a requested [`ControlFlow`] into the one the event loop holds.
+///
+/// An earlier deadline wins over a later one or a plain `Wait`, but only
+/// while it is still pending: a deadline that has already passed would
+/// otherwise wake the event loop immediately, over and over, until the
+/// later deadline arrives.
+///
+/// [`ControlFlow`]: winit::event_loop::ControlFlow
+fn merge_control_flow(
+    current: winit::event_loop::ControlFlow,
+    new: winit::event_loop::ControlFlow,
+    now: Instant,
+) -> winit::event_loop::ControlFlow {
+    use winit::event_loop::ControlFlow;
+
+    match (current, new) {
+        (ControlFlow::WaitUntil(current), ControlFlow::WaitUntil(new))
+            if current < new && current > now =>
+        {
+            ControlFlow::WaitUntil(current)
+        }
+        (ControlFlow::WaitUntil(target), ControlFlow::Wait) if target > now => {
+            ControlFlow::WaitUntil(target)
+        }
+        _ => new,
+    }
+}
+
 #[cfg(feature = "sysinfo")]
 fn system_information(
     graphics: compositor::Information,
@@ -1942,5 +1962,70 @@ fn system_information(
         memory_used,
         graphics_adapter: graphics.adapter,
         graphics_backend: graphics.backend,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::time::Duration;
+    use winit::event_loop::ControlFlow;
+
+    #[test]
+    fn merge_control_flow_drops_a_passed_deadline() {
+        let now = Instant::now();
+        let passed = now - Duration::from_millis(10);
+        let later = now + Duration::from_millis(500);
+
+        assert_eq!(
+            merge_control_flow(
+                ControlFlow::WaitUntil(passed),
+                ControlFlow::WaitUntil(later),
+                now,
+            ),
+            ControlFlow::WaitUntil(later),
+        );
+    }
+
+    #[test]
+    fn merge_control_flow_keeps_the_earliest_pending_deadline() {
+        let now = Instant::now();
+        let passed = now - Duration::from_millis(10);
+        let sooner = now + Duration::from_millis(10);
+        let later = now + Duration::from_millis(500);
+
+        assert_eq!(
+            merge_control_flow(
+                ControlFlow::WaitUntil(sooner),
+                ControlFlow::WaitUntil(later),
+                now,
+            ),
+            ControlFlow::WaitUntil(sooner),
+        );
+        assert_eq!(
+            merge_control_flow(
+                ControlFlow::WaitUntil(later),
+                ControlFlow::WaitUntil(sooner),
+                now,
+            ),
+            ControlFlow::WaitUntil(sooner),
+        );
+        assert_eq!(
+            merge_control_flow(
+                ControlFlow::WaitUntil(sooner),
+                ControlFlow::Wait,
+                now,
+            ),
+            ControlFlow::WaitUntil(sooner),
+        );
+        assert_eq!(
+            merge_control_flow(
+                ControlFlow::WaitUntil(passed),
+                ControlFlow::Wait,
+                now,
+            ),
+            ControlFlow::Wait,
+        );
     }
 }
