@@ -64,3 +64,17 @@ pub(crate) fn emit(trace: Trace<'_>) {
         hook(&trace);
     }
 }
+
+static SKIP_DRAW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Skips `UserInterface::draw` on every redraw while set, for a host that
+/// reads nothing drawn (a headless run asserting only on state). The
+/// renderer then presents whatever it last recorded. Process-wide.
+pub fn set_skip_draw(skip: bool) {
+    SKIP_DRAW.store(skip, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn skip_draw() -> bool {
+    SKIP_DRAW.load(std::sync::atomic::Ordering::Relaxed)
+}

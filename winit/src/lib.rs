@@ -1035,14 +1035,16 @@ pub async fn run_instance<P, E, W, C, K, D>(
 
                         let draw_span = debug::draw(id);
                         trace::emit(Trace::Draw(id));
-                        interface.draw(
-                            &mut window.renderer,
-                            window.state.theme(),
-                            &renderer::Style {
-                                text_color: window.state.text_color(),
-                            },
-                            cursor,
-                        );
+                        if !trace::skip_draw() {
+                            interface.draw(
+                                &mut window.renderer,
+                                window.state.theme(),
+                                &renderer::Style {
+                                    text_color: window.state.text_color(),
+                                },
+                                cursor,
+                            );
+                        }
                         draw_span.finish();
 
                         if let user_interface::State::Updated {
