@@ -10,13 +10,29 @@ use crate::text;
 use std::fmt;
 use std::sync::{self, Arc};
 
-/// The memo shards for plain paragraphs (`with_text`).
-static PLAIN_MEMO: [text::memo::Shard<Internal>; text::memo::SHARDS] =
-    text::memo::new_shards();
+/// The memo for plain paragraphs (`with_text`), byte-bounded.
+static PLAIN_MEMO: text::memo::Memo<Internal> =
+    text::memo::Memo::new(text::memo::BUDGET);
 
-/// The memo shards for rich paragraphs (`with_spans`).
-static RICH_MEMO: [text::memo::Shard<Internal>; text::memo::SHARDS] =
-    text::memo::new_shards();
+/// The memo for rich paragraphs (`with_spans`), byte-bounded.
+static RICH_MEMO: text::memo::Memo<Internal> =
+    text::memo::Memo::new(text::memo::BUDGET);
+
+/// What a shape keeps alive: the paragraph's own fields and its buffer.
+impl text::memo::Weigh for Internal {
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>() + text::memo::buffer_weight(&self.buffer)
+    }
+}
+
+/// The estimated bytes the process-global paragraph memo holds, plain and
+/// rich; each is bounded by [`MEMO_BUDGET`].
+pub fn memo_bytes() -> usize {
+    PLAIN_MEMO.bytes() + RICH_MEMO.bytes()
+}
+
+/// The byte budget of each of the two paragraph memos (plain, rich).
+pub const MEMO_BUDGET: usize = text::memo::BUDGET;
 
 /// Empties the process-global paragraph shape memo, plain and rich, and
 /// returns how many shapes it dropped.
@@ -36,10 +52,8 @@ pub fn memo_len() -> usize {
     text::memo::len(&PLAIN_MEMO) + text::memo::len(&RICH_MEMO)
 }
 
-/// The shards a key belongs to.
-fn memo_of(
-    key: &text::memo::Key,
-) -> &'static [text::memo::Shard<Internal>; text::memo::SHARDS] {
+/// The memo a key belongs to.
+fn memo_of(key: &text::memo::Key) -> &'static text::memo::Memo<Internal> {
     if key.is_rich() {
         &RICH_MEMO
     } else {
@@ -676,6 +690,49 @@ mod tests {
             "the same inputs shape afresh after a release"
         );
         assert_eq!(held.min_bounds(), reshaped.min_bounds());
+    }
+
+    /// WGUI-D967 on real shapes: a memo shaping many more distinct
+    /// paragraphs than its byte budget holds stays under it, and a longer
+    /// paragraph weighs more than a shorter one.
+    #[test]
+    fn shaping_past_the_byte_budget_stays_under_it() {
+        static SMALL: text::memo::Memo<Internal> =
+            text::memo::Memo::new(256 << 10);
+
+        let contents: Vec<String> = (0..600)
+            .map(|i| format!("distinct paragraph {i} with some words to wrap"))
+            .collect();
+
+        for content in &contents {
+            let shape = text(content, 120.0);
+            let key = text::memo::Key::plain(&shape);
+            let _ = text::memo::get_or_shape(&SMALL, key, |key| {
+                shape_text(shape, key)
+            });
+
+            assert!(
+                SMALL.bytes() <= 256 << 10,
+                "over budget: {}",
+                SMALL.bytes()
+            );
+        }
+
+        assert!(
+            text::memo::len(&SMALL) < contents.len(),
+            "the budget held every distinct paragraph"
+        );
+
+        let weigh = |content: &str| {
+            let shape = text(content, 120.0);
+            let key = Arc::new(text::memo::Key::plain(&shape));
+            text::memo::Weigh::weight(&*shape_text(shape, key))
+        };
+        let short = weigh("short");
+        let long = weigh(&"a much longer paragraph ".repeat(40));
+
+        assert!(short >= "short".len());
+        assert!(long > short, "weight did not grow with the text");
     }
 
     /// The resized shape is keyed by the bounds it was resized TO, so a
