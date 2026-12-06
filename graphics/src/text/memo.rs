@@ -18,9 +18,11 @@
 //!   eviction sweep then keeps what has been used since the last sweep -- the
 //!   same second-chance policy as [`crate::text::Cache::trim`], which is what
 //!   iced already does for the renderer-side text cache.
-//! * **It is bounded.** [`SHARDS`] * `SHARD_CAPACITY` entries, and a sweep
-//!   always leaves a shard at most half full, so the bound holds even when
-//!   every entry claims recent use.
+//! * **It is bounded by bytes.** Each [`Memo`] carries a byte budget over
+//!   the estimated retained size of its shapes ([`Weigh`]); an insert that
+//!   takes it over sweeps shards in turn until it is back under three
+//!   quarters, and a shape too big for an eighth of it is handed back but
+//!   never kept. [`SHARDS`] * `SHARD_CAPACITY` still caps the entry count.
 //!
 //! [`FontSystem`]: crate::text::FontSystem
 //! [`Paragraph::with_text`]: crate::text::Paragraph
@@ -32,7 +34,9 @@ use crate::core::{Color, Font, Pixels, Size};
 
 use rustc_hash::FxBuildHasher;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// The current [`crate::text::Version`] of the global font system, mirrored
@@ -260,6 +264,18 @@ impl Key {
         }
     }
 
+    /// The heap the key itself retains once published: its own size plus
+    /// the content and span texts it owns.
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.content.len()
+            + self
+                .spans
+                .iter()
+                .map(|span| std::mem::size_of::<SpanKey>() + span.text.len())
+                .sum::<usize>()
+    }
+
     /// Whether this key belongs to a rich paragraph's key space.
     pub(crate) fn is_rich(&self) -> bool {
         self.kind == Kind::Rich
@@ -313,21 +329,119 @@ const SHARD_CAPACITY: usize = 512;
 pub(crate) struct Entry<T> {
     value: Arc<T>,
     used: AtomicBool,
+    /// What the entry was weighed at when published, key included.
+    bytes: usize,
 }
 
 pub(crate) type Shard<T> = RwLock<HashMap<Arc<Key>, Entry<T>, FxBuildHasher>>;
 
-/// Builds the shard array backing one memo, usable in a `static`.
-pub(crate) const fn new_shards<T>() -> [Shard<T>; SHARDS] {
-    [const { RwLock::new(HashMap::with_hasher(FxBuildHasher)) }; SHARDS]
+/// The byte budget of one process-global memo (plain or rich): the
+/// estimated retained size of every shape it holds, keys included.
+pub(crate) const BUDGET: usize = 16 << 20;
+
+/// What a memoized value retains on the heap, as the byte budget counts it.
+pub(crate) trait Weigh {
+    /// The estimated bytes the value keeps alive while the memo holds it.
+    fn weight(&self) -> usize;
+}
+
+/// One memo: its shards plus the running weight the byte budget reads.
+pub(crate) struct Memo<T> {
+    shards: [Shard<T>; SHARDS],
+    /// The sum of every held entry's `bytes`.
+    bytes: AtomicUsize,
+    /// The shard the next byte trim starts at, so trims rotate.
+    cursor: AtomicUsize,
+    budget: usize,
+}
+
+impl<T> Memo<T> {
+    /// An empty memo holding at most `budget` estimated bytes; usable in a
+    /// `static`.
+    pub(crate) const fn new(budget: usize) -> Self {
+        Self {
+            shards: [const { RwLock::new(HashMap::with_hasher(FxBuildHasher)) };
+                SHARDS],
+            bytes: AtomicUsize::new(0),
+            cursor: AtomicUsize::new(0),
+            budget,
+        }
+    }
+
+    /// The estimated bytes the memo holds now.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// The largest single entry it keeps: an eighth of the budget, so one
+    /// huge shape can never evict the rest of the memo.
+    fn max_entry(&self) -> usize {
+        self.budget / 8
+    }
+}
+
+/// An estimate of what a shaped [`cosmic_text::Buffer`] retains on the
+/// heap: per line, its text, attribute spans, shaped spans, words and
+/// glyphs, and laid-out lines and glyphs, each counted as length times
+/// element size. Vec capacity past length and the font system's own caches
+/// are not visible through `cosmic_text`'s API and are not counted, so this
+/// is a lower bound on the true retained size.
+///
+/// [`cosmic_text::Buffer`]: crate::text::cosmic_text::Buffer
+pub(crate) fn buffer_weight(
+    buffer: &crate::text::cosmic_text::Buffer,
+) -> usize {
+    use crate::text::cosmic_text as ct;
+    use std::mem::size_of;
+
+    buffer
+        .lines
+        .iter()
+        .map(|line| {
+            let attrs = line.attrs_list().spans_iter().count()
+                * size_of::<(std::ops::Range<usize>, ct::AttrsOwned)>();
+
+            let shaped = line.shape_opt().map_or(0, |shape| {
+                shape
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        size_of::<ct::ShapeSpan>()
+                            + span
+                                .words
+                                .iter()
+                                .map(|word| {
+                                    size_of::<ct::ShapeWord>()
+                                        + word.glyphs.len()
+                                            * size_of::<ct::ShapeGlyph>()
+                                })
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+            });
+
+            let laid = line.layout_opt().map_or(0, |lines| {
+                lines
+                    .iter()
+                    .map(|laid| {
+                        size_of::<ct::LayoutLine>()
+                            + laid.glyphs.len() * size_of::<ct::LayoutGlyph>()
+                    })
+                    .sum::<usize>()
+            });
+
+            size_of::<ct::BufferLine>()
+                + line.text().len()
+                + attrs
+                + shaped
+                + laid
+        })
+        .sum()
 }
 
 /// Looks `key` up without shaping anything.
-pub(crate) fn get<T>(
-    shards: &'static [Shard<T>; SHARDS],
-    key: &Key,
-) -> Option<Arc<T>> {
-    let shard = &shards[shard_of(key)];
+pub(crate) fn get<T>(memo: &'static Memo<T>, key: &Key) -> Option<Arc<T>> {
+    let shard = &memo.shards[shard_of(key)];
     let read = shard.read().expect("Read paragraph memo");
 
     let value = read.get(key).map(|entry| {
@@ -342,9 +456,10 @@ pub(crate) fn get<T>(
     value
 }
 
-/// Publishes `value` under `key`, sweeping first if the shard is full.
-pub(crate) fn insert<T>(
-    shards: &'static [Shard<T>; SHARDS],
+/// Publishes `value` under `key`, sweeping first if the shard is full, then
+/// trimming the memo back under its byte budget if the entry took it over.
+pub(crate) fn insert<T: Weigh>(
+    memo: &'static Memo<T>,
     key: Arc<Key>,
     value: Arc<T>,
 ) {
@@ -354,29 +469,71 @@ pub(crate) fn insert<T>(
         return;
     }
 
-    let mut write = shards[shard_of(&key)]
-        .write()
-        .expect("Write paragraph memo");
+    let bytes = value.weight()
+        + key.weight()
+        + std::mem::size_of::<(Arc<Key>, Entry<T>)>();
 
-    if write.len() >= SHARD_CAPACITY {
-        sweep(&mut write);
+    // Too big to keep without crowding out the rest: shaped, never kept.
+    if bytes > memo.max_entry() {
+        return;
     }
 
-    let entry = Entry {
-        value,
-        used: AtomicBool::new(true),
-    };
+    {
+        let mut write = memo.shards[shard_of(&key)]
+            .write()
+            .expect("Write paragraph memo");
 
-    if write.insert(key, entry).is_some() {
-        record_herd();
+        if write.len() >= SHARD_CAPACITY {
+            let freed = sweep(&mut write);
+            let _ = memo.bytes.fetch_sub(freed, Ordering::Relaxed);
+        }
+
+        let entry = Entry {
+            value,
+            used: AtomicBool::new(true),
+            bytes,
+        };
+
+        let _ = memo.bytes.fetch_add(bytes, Ordering::Relaxed);
+
+        if let Some(old) = write.insert(key, entry) {
+            let _ = memo.bytes.fetch_sub(old.bytes, Ordering::Relaxed);
+            record_herd();
+        }
+    }
+
+    if memo.bytes() > memo.budget {
+        trim(memo, memo.budget / 4 * 3);
+    }
+}
+
+/// Sweeps shards in turn, from where the last trim stopped, until the memo
+/// weighs at most `target`. A sweep keeps only entries used since the last
+/// one and clears their mark, so two rounds drop every entry nothing used
+/// in between: with no concurrent hits the memo always ends at `target`.
+/// One shard's write lock is held at a time, never two.
+fn trim<T>(memo: &Memo<T>, target: usize) {
+    for _ in 0..2 * SHARDS {
+        if memo.bytes() <= target {
+            return;
+        }
+
+        let shard = memo.cursor.fetch_add(1, Ordering::Relaxed) % SHARDS;
+        let freed = sweep(
+            &mut memo.shards[shard].write().expect("Write paragraph memo"),
+        );
+
+        let _ = memo.bytes.fetch_sub(freed, Ordering::Relaxed);
     }
 }
 
 /// Drops the entries of one shard that have not been used since the last
-/// sweep, leaving the shard at most half full either way.
-fn sweep<T>(map: &mut HashMap<Arc<Key>, Entry<T>, FxBuildHasher>) {
+/// sweep, leaving the shard at most half full either way, and returns the
+/// bytes it dropped.
+fn sweep<T>(map: &mut HashMap<Arc<Key>, Entry<T>, FxBuildHasher>) -> usize {
     let before = map.len();
     let mut kept = 0;
+    let mut freed = 0;
 
     map.retain(|_, entry| {
         let keep = entry.used.swap(false, Ordering::Relaxed)
@@ -384,12 +541,16 @@ fn sweep<T>(map: &mut HashMap<Arc<Key>, Entry<T>, FxBuildHasher>) {
 
         if keep {
             kept += 1;
+        } else {
+            freed += entry.bytes;
         }
 
         keep
     });
 
     record_eviction(before - map.len());
+
+    freed
 }
 
 /// Empties every shard and gives each one's table back to the allocator,
@@ -401,24 +562,26 @@ fn sweep<T>(map: &mut HashMap<Arc<Key>, Entry<T>, FxBuildHasher>) {
 /// shaped otherwise stays resident until enough newer shapes evict it. A
 /// shape a live `Paragraph` still holds survives in that paragraph; the memo
 /// only drops its own reference.
-pub(crate) fn clear<T>(shards: &[Shard<T>; SHARDS]) -> usize {
-    shards
+pub(crate) fn clear<T>(memo: &Memo<T>) -> usize {
+    memo.shards
         .iter()
         .map(|shard| {
             let mut write = shard.write().expect("Write paragraph memo");
             let dropped = write.len();
+            let freed: usize = write.values().map(|entry| entry.bytes).sum();
 
             write.clear();
             write.shrink_to_fit();
+            let _ = memo.bytes.fetch_sub(freed, Ordering::Relaxed);
 
             dropped
         })
         .sum()
 }
 
-/// How many entries the shards hold.
-pub(crate) fn len<T>(shards: &[Shard<T>; SHARDS]) -> usize {
-    shards
+/// How many entries the memo holds.
+pub(crate) fn len<T>(memo: &Memo<T>) -> usize {
+    memo.shards
         .iter()
         .map(|shard| shard.read().expect("Read paragraph memo").len())
         .sum()
@@ -430,21 +593,22 @@ pub(crate) fn len<T>(shards: &[Shard<T>; SHARDS]) -> usize {
 /// and is handed the key so the result can remember what produced it. On a
 /// hit nothing touches `font_system()`.
 pub(crate) fn get_or_shape<T, F>(
-    shards: &'static [Shard<T>; SHARDS],
+    memo: &'static Memo<T>,
     key: Key,
     shape: F,
 ) -> Arc<T>
 where
+    T: Weigh,
     F: FnOnce(Arc<Key>) -> Arc<T>,
 {
-    if let Some(hit) = get(shards, &key) {
+    if let Some(hit) = get(memo, &key) {
         return hit;
     }
 
     let key = Arc::new(key);
     let shaped = shape(Arc::clone(&key));
 
-    insert(shards, key, Arc::clone(&shaped));
+    insert(memo, key, Arc::clone(&shaped));
 
     shaped
 }
@@ -479,15 +643,77 @@ mod tests {
         Entry {
             value: Arc::new(value),
             used: AtomicBool::new(used),
+            bytes: 1,
         }
+    }
+
+    /// A test value weighs what it says.
+    impl Weigh for u32 {
+        fn weight(&self) -> usize {
+            *self as usize
+        }
+    }
+
+    fn leaked(budget: usize) -> &'static Memo<u32> {
+        Box::leak(Box::new(Memo::new(budget)))
+    }
+
+    /// The sum the byte budget reads matches the entries actually held.
+    fn held_bytes(memo: &Memo<u32>) -> usize {
+        memo.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .read()
+                    .expect("Read test shard")
+                    .values()
+                    .map(|entry| entry.bytes)
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// WGUI-D967: the memo stays under its byte budget however many distinct
+    /// shapes go through it, and its running total is the entries' own sum.
+    #[test]
+    fn the_memo_stays_under_its_byte_budget() {
+        let budget = 1 << 20;
+        let memo = leaked(budget);
+        let weight = 16 << 10;
+        let shapes = 4 * budget / weight;
+
+        for i in 0..shapes {
+            insert(
+                memo,
+                Arc::new(key("bytes", i as f32)),
+                Arc::new(weight as u32),
+            );
+
+            assert!(memo.bytes() <= budget, "over budget after insert {i}");
+            assert_eq!(memo.bytes(), held_bytes(memo));
+        }
+
+        assert!(len(memo) < shapes, "it held every distinct shape");
+        assert!(len(memo) > 0, "it kept nothing");
+    }
+
+    /// A shape weighing more than an eighth of the budget is never kept.
+    #[test]
+    fn a_shape_too_big_for_the_budget_is_not_kept() {
+        let memo = leaked(1 << 20);
+        let key = key("huge", 1.0);
+
+        insert(memo, Arc::new(key.clone()), Arc::new((1 << 20) / 8 + 1));
+
+        assert!(get(memo, &key).is_none());
+        assert_eq!(memo.bytes(), 0);
     }
 
     /// `clear` empties every shard, whichever one a key landed in, and a
     /// cleared key is a miss.
     #[test]
     fn a_clear_empties_every_shard() {
-        let shards: &'static [Shard<u32>; SHARDS] =
-            Box::leak(Box::new(new_shards()));
+        let shards = leaked(BUDGET);
 
         for i in 0..SHARDS * 4 {
             insert(shards, Arc::new(key("clear", i as f32)), Arc::new(1));
@@ -496,6 +722,7 @@ mod tests {
         assert_eq!(len(shards), SHARDS * 4);
         assert_eq!(clear(shards), SHARDS * 4, "clear reports what it dropped");
         assert_eq!(len(shards), 0);
+        assert_eq!(shards.bytes(), 0, "clear gives back its bytes");
         assert!(get(shards, &key("clear", 0.0)).is_none());
         assert_eq!(clear(shards), 0, "a second clear finds nothing");
     }
@@ -515,7 +742,7 @@ mod tests {
             );
         }
 
-        sweep(&mut map);
+        let _ = sweep(&mut map);
 
         assert_eq!(
             map.len(),
@@ -529,7 +756,7 @@ mod tests {
 
         // Nothing was touched since, so the next sweep takes the rest: the
         // survivors' `used` flag was cleared by the sweep that kept them.
-        sweep(&mut map);
+        let _ = sweep(&mut map);
 
         assert!(map.is_empty(), "a second chance is not a third one");
     }
@@ -544,7 +771,7 @@ mod tests {
                 .insert(Arc::new(key("busy", i as f32)), entry(i as u32, true));
         }
 
-        sweep(&mut map);
+        let _ = sweep(&mut map);
 
         assert_eq!(map.len(), SHARD_CAPACITY / 2);
     }
@@ -553,16 +780,16 @@ mod tests {
     /// in the process.
     #[test]
     fn a_hit_marks_its_entry_used() {
-        let shards: &'static [Shard<u32>; SHARDS] =
-            Box::leak(Box::new(new_shards()));
+        let shards = leaked(BUDGET);
 
         let key = key("marked", 1.0);
 
         insert(shards, Arc::new(key.clone()), Arc::new(7));
 
         {
-            let shard =
-                shards[shard_of(&key)].write().expect("Write test shard");
+            let shard = shards.shards[shard_of(&key)]
+                .write()
+                .expect("Write test shard");
 
             shard
                 .get(&key)
@@ -573,7 +800,9 @@ mod tests {
 
         assert_eq!(get(shards, &key).as_deref(), Some(&7));
 
-        let shard = shards[shard_of(&key)].read().expect("Read test shard");
+        let shard = shards.shards[shard_of(&key)]
+            .read()
+            .expect("Read test shard");
 
         assert!(
             shard
