@@ -18,10 +18,13 @@ static PLAIN_MEMO: text::memo::Memo<Internal> =
 static RICH_MEMO: text::memo::Memo<Internal> =
     text::memo::Memo::new(text::memo::BUDGET);
 
-/// What a shape keeps alive: the paragraph's own fields and its buffer.
+/// What a shape keeps alive: its `Arc` chunk (two counts and the
+/// paragraph's own fields) and its buffer.
 impl text::memo::Weigh for Internal {
     fn weight(&self) -> usize {
-        std::mem::size_of::<Self>() + text::memo::buffer_weight(&self.buffer)
+        text::memo::chunk(
+            2 * std::mem::size_of::<usize>() + std::mem::size_of::<Self>(),
+        ) + text::memo::buffer_weight(&self.buffer)
     }
 }
 
@@ -37,8 +40,8 @@ pub const MEMO_BUDGET: usize = text::memo::BUDGET;
 /// Empties the process-global paragraph shape memo, plain and rich, and
 /// returns how many shapes it dropped.
 ///
-/// The memo is bounded by entry count, not bytes, so a long-lived process
-/// keeps up to its capacity of shaped buffers from work it has finished.
+/// Each memo is bounded by [`MEMO_BUDGET`] bytes, so a long-lived process
+/// keeps up to that much of shaped buffers from work it has finished.
 /// A host that serves many independent runs from one process calls this
 /// between runs so each starts from a fresh process's memo. Live
 /// [`Paragraph`]s keep their shapes; the next shape of the same inputs is a

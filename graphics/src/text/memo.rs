@@ -264,15 +264,17 @@ impl Key {
         }
     }
 
-    /// The heap the key itself retains once published: its own size plus
-    /// the content and span texts it owns.
+    /// The heap the key itself retains once published: its `Arc` chunk
+    /// (two counts and the key) plus the content and span texts it owns,
+    /// each allocation as [`chunk`] counts it.
     fn weight(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.content.len()
+        chunk(2 * std::mem::size_of::<usize>() + std::mem::size_of::<Self>())
+            + chunk(self.content.capacity())
+            + vec_bytes(&self.spans)
             + self
                 .spans
                 .iter()
-                .map(|span| std::mem::size_of::<SpanKey>() + span.text.len())
+                .map(|span| chunk(span.text.capacity()))
                 .sum::<usize>()
     }
 
@@ -380,12 +382,64 @@ impl<T> Memo<T> {
     }
 }
 
-/// An estimate of what a shaped [`cosmic_text::Buffer`] retains on the
-/// heap: per line, its text, attribute spans, shaped spans, words and
-/// glyphs, and laid-out lines and glyphs, each counted as length times
-/// element size. Vec capacity past length and the font system's own caches
-/// are not visible through `cosmic_text`'s API and are not counted, so this
-/// is a lower bound on the true retained size.
+/// What one heap allocation of `bytes` really occupies: a malloc chunk
+/// carries an 8-byte header, is rounded up to 16 bytes and is at least 32
+/// (glibc's layout; other allocators are within a few bytes of it). An
+/// empty allocation costs nothing.
+pub(crate) const fn chunk(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        let rounded = (bytes + 8 + 15) & !15;
+
+        if rounded < 32 { 32 } else { rounded }
+    }
+}
+
+/// The chunk a `Vec`'s buffer occupies: its CAPACITY, not its length, since
+/// a vector grown by pushes keeps up to twice what it holds.
+pub(crate) fn vec_bytes<T>(vec: &Vec<T>) -> usize {
+    chunk(vec.capacity() * std::mem::size_of::<T>())
+}
+
+/// What a `std` `HashMap` slot costs per entry: the slot itself plus its
+/// control byte, over the table's load. A table runs between 7/16 and 7/8
+/// full and the memo's shards never shrink after a sweep, so an entry is
+/// charged at a load of one half.
+pub(crate) const fn slot_bytes<K, V>() -> usize {
+    2 * (std::mem::size_of::<(K, V)>() + 1)
+}
+
+/// What a `std` `BTreeMap` of `count` entries of `entry` bytes occupies when
+/// filled in ascending order, as `cosmic_text` fills a line's attribute
+/// spans: an 11-entry leaf splits 6 left, 1 up, the rest right, so past the
+/// first leaf each holds 7 entries; past one leaf, internal nodes (a leaf
+/// plus 12 edges) hold up to 7 leaves each.
+pub(crate) fn btree_bytes(count: usize, entry: usize) -> usize {
+    /// Entries per node (`std`'s `B` = 6, so `2B - 1`).
+    const NODE: usize = 11;
+
+    let leaf = chunk(NODE * entry + 16);
+    let leaves = match count {
+        0 => 0,
+        1..=NODE => 1,
+        _ => 1 + (count - NODE).div_ceil(7),
+    };
+    let internal = if leaves > 1 { leaves.div_ceil(7) } else { 0 };
+
+    leaves * leaf + internal * chunk(NODE * entry + 16 + 12 * 8)
+}
+
+/// What a shaped [`cosmic_text::Buffer`] retains on the heap, chunk by
+/// chunk: its line vector, and per line its text, attribute spans (a
+/// B-tree of 11-entry nodes), shaped spans, words and glyphs, and laid-out
+/// lines and glyphs -- each vector by capacity, each allocation with its
+/// malloc overhead. Only a line's text is counted by length, its capacity
+/// not being visible; `cosmic_text` builds it to size.
+///
+/// WGUI-D967: counting lengths alone missed half the real retention (a
+/// mallinfo2 delta read 2.15x the estimate for hex-dump rows); the
+/// `memo_heap` integration test holds this within budget on the real heap.
 ///
 /// [`cosmic_text::Buffer`]: crate::text::cosmic_text::Buffer
 pub(crate) fn buffer_weight(
@@ -394,49 +448,49 @@ pub(crate) fn buffer_weight(
     use crate::text::cosmic_text as ct;
     use std::mem::size_of;
 
-    buffer
+    let lines = buffer
         .lines
         .iter()
         .map(|line| {
-            let attrs = line.attrs_list().spans_iter().count()
-                * size_of::<(std::ops::Range<usize>, ct::AttrsOwned)>();
+            let spans = line.attrs_list().spans_iter();
+            let (count, features) =
+                spans.fold((0_usize, 0), |(n, f), (_, attrs)| {
+                    (n + 1, f + vec_bytes(&attrs.font_features.features))
+                });
+            let attrs = btree_bytes(
+                count,
+                size_of::<(std::ops::Range<usize>, ct::AttrsOwned)>(),
+            ) + features;
 
             let shaped = line.shape_opt().map_or(0, |shape| {
-                shape
-                    .spans
-                    .iter()
-                    .map(|span| {
-                        size_of::<ct::ShapeSpan>()
-                            + span
-                                .words
-                                .iter()
-                                .map(|word| {
-                                    size_of::<ct::ShapeWord>()
-                                        + word.glyphs.len()
-                                            * size_of::<ct::ShapeGlyph>()
-                                })
-                                .sum::<usize>()
-                    })
-                    .sum::<usize>()
+                vec_bytes(&shape.spans)
+                    + shape
+                        .spans
+                        .iter()
+                        .map(|span| {
+                            vec_bytes(&span.words)
+                                + span
+                                    .words
+                                    .iter()
+                                    .map(|word| vec_bytes(&word.glyphs))
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
             });
 
             let laid = line.layout_opt().map_or(0, |lines| {
-                lines
-                    .iter()
-                    .map(|laid| {
-                        size_of::<ct::LayoutLine>()
-                            + laid.glyphs.len() * size_of::<ct::LayoutGlyph>()
-                    })
-                    .sum::<usize>()
+                vec_bytes(lines)
+                    + lines
+                        .iter()
+                        .map(|laid| vec_bytes(&laid.glyphs))
+                        .sum::<usize>()
             });
 
-            size_of::<ct::BufferLine>()
-                + line.text().len()
-                + attrs
-                + shaped
-                + laid
+            chunk(line.text().len()) + attrs + shaped + laid
         })
-        .sum()
+        .sum::<usize>();
+
+    vec_bytes(&buffer.lines) + lines
 }
 
 /// Looks `key` up without shaping anything.
@@ -469,9 +523,8 @@ pub(crate) fn insert<T: Weigh>(
         return;
     }
 
-    let bytes = value.weight()
-        + key.weight()
-        + std::mem::size_of::<(Arc<Key>, Entry<T>)>();
+    let bytes =
+        value.weight() + key.weight() + slot_bytes::<Arc<Key>, Entry<T>>();
 
     // Too big to keep without crowding out the rest: shaped, never kept.
     if bytes > memo.max_entry() {
@@ -557,11 +610,11 @@ fn sweep<T>(map: &mut HashMap<Arc<Key>, Entry<T>, FxBuildHasher>) -> usize {
 /// returning how many entries were dropped.
 ///
 /// For a host that wants a later stretch of work to start from a fresh
-/// process's state (a test runner serving many runs from one process): the
-/// memo is bounded by entry count, not bytes, so whatever an earlier run
-/// shaped otherwise stays resident until enough newer shapes evict it. A
-/// shape a live `Paragraph` still holds survives in that paragraph; the memo
-/// only drops its own reference.
+/// process's state (a test runner serving many runs from one process):
+/// whatever an earlier run shaped otherwise stays resident, up to the byte
+/// budget, until enough newer shapes evict it. A shape a live `Paragraph`
+/// still holds survives in that paragraph; the memo only drops its own
+/// reference.
 pub(crate) fn clear<T>(memo: &Memo<T>) -> usize {
     memo.shards
         .iter()
