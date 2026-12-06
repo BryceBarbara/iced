@@ -392,6 +392,38 @@ fn sweep<T>(map: &mut HashMap<Arc<Key>, Entry<T>, FxBuildHasher>) {
     record_eviction(before - map.len());
 }
 
+/// Empties every shard and gives each one's table back to the allocator,
+/// returning how many entries were dropped.
+///
+/// For a host that wants a later stretch of work to start from a fresh
+/// process's state (a test runner serving many runs from one process): the
+/// memo is bounded by entry count, not bytes, so whatever an earlier run
+/// shaped otherwise stays resident until enough newer shapes evict it. A
+/// shape a live `Paragraph` still holds survives in that paragraph; the memo
+/// only drops its own reference.
+pub(crate) fn clear<T>(shards: &[Shard<T>; SHARDS]) -> usize {
+    shards
+        .iter()
+        .map(|shard| {
+            let mut write = shard.write().expect("Write paragraph memo");
+            let dropped = write.len();
+
+            write.clear();
+            write.shrink_to_fit();
+
+            dropped
+        })
+        .sum()
+}
+
+/// How many entries the shards hold.
+pub(crate) fn len<T>(shards: &[Shard<T>; SHARDS]) -> usize {
+    shards
+        .iter()
+        .map(|shard| shard.read().expect("Read paragraph memo").len())
+        .sum()
+}
+
 /// Looks `key` up, calling `shape` only on a miss.
 ///
 /// `shape` is the original body of `with_text` / `with_spans`, lock and all,
@@ -448,6 +480,24 @@ mod tests {
             value: Arc::new(value),
             used: AtomicBool::new(used),
         }
+    }
+
+    /// `clear` empties every shard, whichever one a key landed in, and a
+    /// cleared key is a miss.
+    #[test]
+    fn a_clear_empties_every_shard() {
+        let shards: &'static [Shard<u32>; SHARDS] =
+            Box::leak(Box::new(new_shards()));
+
+        for i in 0..SHARDS * 4 {
+            insert(shards, Arc::new(key("clear", i as f32)), Arc::new(1));
+        }
+
+        assert_eq!(len(shards), SHARDS * 4);
+        assert_eq!(clear(shards), SHARDS * 4, "clear reports what it dropped");
+        assert_eq!(len(shards), 0);
+        assert!(get(shards, &key("clear", 0.0)).is_none());
+        assert_eq!(clear(shards), 0, "a second clear finds nothing");
     }
 
     /// The eviction policy, which is the only thing standing between an
