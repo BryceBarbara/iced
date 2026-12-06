@@ -18,6 +18,24 @@ static PLAIN_MEMO: [text::memo::Shard<Internal>; text::memo::SHARDS] =
 static RICH_MEMO: [text::memo::Shard<Internal>; text::memo::SHARDS] =
     text::memo::new_shards();
 
+/// Empties the process-global paragraph shape memo, plain and rich, and
+/// returns how many shapes it dropped.
+///
+/// The memo is bounded by entry count, not bytes, so a long-lived process
+/// keeps up to its capacity of shaped buffers from work it has finished.
+/// A host that serves many independent runs from one process calls this
+/// between runs so each starts from a fresh process's memo. Live
+/// [`Paragraph`]s keep their shapes; the next shape of the same inputs is a
+/// miss and re-populates the memo.
+pub fn release_memo() -> usize {
+    text::memo::clear(&PLAIN_MEMO) + text::memo::clear(&RICH_MEMO)
+}
+
+/// How many shapes the process-global paragraph memo holds, plain and rich.
+pub fn memo_len() -> usize {
+    text::memo::len(&PLAIN_MEMO) + text::memo::len(&RICH_MEMO)
+}
+
 /// The shards a key belongs to.
 fn memo_of(
     key: &text::memo::Key,
@@ -570,8 +588,19 @@ mod tests {
     ///
     /// Observable as pointer identity: a resize that cloned would leave the
     /// two paragraphs on two different allocations.
+    /// Serializes the tests that need a memo entry to outlive a few calls
+    /// against the one that empties the process-global memo.
+    static GLOBAL_MEMO: sync::Mutex<()> = sync::Mutex::new(());
+
+    fn global_memo() -> sync::MutexGuard<'static, ()> {
+        GLOBAL_MEMO
+            .lock()
+            .unwrap_or_else(sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn a_resize_after_a_memo_hit_shares_the_resized_shape() {
+        let _memo = global_memo();
         let resized = Size::new(123.0, 45.0);
         let shape = text("a resize must not deep-clone this buffer", 600.0);
 
@@ -597,6 +626,56 @@ mod tests {
         );
         assert_eq!(second.bounds(), resized);
         assert_eq!(second.min_bounds(), first.min_bounds());
+    }
+
+    /// `release_memo` drops every shape the memo holds, plain and rich: the
+    /// same inputs shape afresh afterwards, while a paragraph that was live
+    /// across the release keeps its own shape.
+    #[test]
+    fn release_memo_empties_the_plain_and_rich_memos() {
+        let _memo = global_memo();
+
+        let plain = text("released plain", 300.0);
+        let spans = [Span::<'_, ()>::new("released rich")];
+        let rich = Text {
+            content: &spans[..],
+            bounds: plain.bounds,
+            size: plain.size,
+            line_height: plain.line_height,
+            font: plain.font,
+            align_x: plain.align_x,
+            align_y: plain.align_y,
+            shaping: plain.shaping,
+            wrapping: plain.wrapping,
+        };
+
+        let held = Paragraph::with_text(plain);
+        let _ = Paragraph::with_spans(rich);
+
+        let plain_key = text::memo::Key::plain(&plain);
+        let rich_key = text::memo::Key::rich(&rich);
+
+        assert!(text::memo::get(&PLAIN_MEMO, &plain_key).is_some());
+        assert!(text::memo::get(&RICH_MEMO, &rich_key).is_some());
+        assert!(memo_len() >= 2);
+
+        assert!(release_memo() >= 2, "both shapes were dropped");
+        assert!(
+            text::memo::get(&PLAIN_MEMO, &plain_key).is_none(),
+            "a released plain shape is a miss"
+        );
+        assert!(
+            text::memo::get(&RICH_MEMO, &rich_key).is_none(),
+            "a released rich shape is a miss"
+        );
+
+        let reshaped = Paragraph::with_text(plain);
+
+        assert!(
+            !Arc::ptr_eq(&held.0, &reshaped.0),
+            "the same inputs shape afresh after a release"
+        );
+        assert_eq!(held.min_bounds(), reshaped.min_bounds());
     }
 
     /// The resized shape is keyed by the bounds it was resized TO, so a
